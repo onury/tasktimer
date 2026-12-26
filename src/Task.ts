@@ -61,6 +61,12 @@ class Task<TData = any> {
   #markedCompleted!: boolean;
 
   /**
+   *  Number of runs that have started but not finished yet.
+   *  @internal
+   */
+  #pendingRuns = 0;
+
+  /**
    *  Internal state and resolved options.
    *  @internal
    */
@@ -314,6 +320,8 @@ class Task<TData = any> {
     // current runs must be set before execution, or it might drift if some
     // async runs finish faster than others.
     this.#state.currentRuns++;
+    // counted before `onRun()`: a `task` listener may restart the timer.
+    this.#pendingRuns++;
     onRun();
 
     if (this.defer) {
@@ -325,20 +333,27 @@ class Task<TData = any> {
 
   /**
    *  Ends the task once its `stopDate` has passed, without running it, and
-   *  informs the owning timer. A deadline ends a disabled task too. Called only
-   *  by {@link TaskTimer} before it considers the task for a run.
-   *  @returns Whether the task is completed.
+   *  informs the owning timer. A deadline ends a disabled task too. Also skips
+   *  a task whose `totalRuns` have all been started: a run still in flight
+   *  reports completion when it finishes; with none (`totalRuns` was lowered
+   *  between runs) it is reported here. Called only by {@link TaskTimer} before
+   *  it considers the task for a run.
+   *  @returns Whether the task is completed or has no runs left to start.
    *  @internal
    */
   _expire(): boolean {
     if (this.#markedCompleted) return true;
     const { stopDate } = this.#state;
-    if (!stopDate || Date.now() < Number(stopDate)) return false;
-    this.#markedCompleted = true;
-    // Freeze `time.elapsed` only for a task that has run; one that never ran
-    // keeps `{ 0, 0, 0 }`.
-    if (this.#state.timeOnFirstRun) this.#state.timeOnLastRun = Date.now();
-    this.#timer._taskCompleted(this);
+    if (stopDate && Date.now() >= Number(stopDate)) {
+      this.#markedCompleted = true;
+      // Freeze `time.elapsed` only for a task that has run; one that never ran
+      // keeps `{ 0, 0, 0 }`.
+      if (this.#state.timeOnFirstRun) this.#state.timeOnLastRun = Date.now();
+      this.#timer._taskCompleted(this);
+      return true;
+    }
+    if (!this.totalRuns || this.currentRuns < this.totalRuns) return false;
+    if (this.#pendingRuns === 0) this.#done();
     return true;
   }
 
@@ -374,7 +389,7 @@ class Task<TData = any> {
    *  @internal
    */
   #done(): void {
-    if (this.completed) {
+    if (!this.#markedCompleted && this.completed) {
       this.#markedCompleted = true;
       this.#state.timeOnLastRun = Date.now();
       this.#timer._taskCompleted(this);
@@ -387,25 +402,30 @@ class Task<TData = any> {
    *  @internal
    */
   #execCallback(): void {
+    let finished = false;
+    const done = (): void => {
+      // a callback may call `done()` more than once; count its run only once.
+      if (!finished) this.#pendingRuns--;
+      finished = true;
+      this.#done();
+    };
     try {
-      const result = this.callback(this, () => this.#done());
+      const result = this.callback(this, done);
       if (this.callback.length >= 2) {
         // async; resolved by the user calling done() within the callback.
       } else if (utils.isPromise(result)) {
-        (result as Promise<unknown>)
-          .then(() => this.#done())
-          .catch((err: Error) => {
-            this.#emitError(err);
-            // an errored run still happened — let it count toward completion
-            this.#done();
-          });
+        (result as Promise<unknown>).then(done).catch((err: Error) => {
+          this.#emitError(err);
+          // an errored run still happened — let it count toward completion
+          done();
+        });
       } else {
-        this.#done();
+        done();
       }
     } catch (err) {
       this.#emitError(err as Error);
       // an errored run still happened — let it count toward completion
-      this.#done();
+      done();
     }
   }
 

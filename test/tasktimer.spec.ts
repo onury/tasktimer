@@ -857,6 +857,235 @@ describe('Task callbacks', () => {
       timer.start();
     }));
 
+  it('does not exceed totalRuns for a slow Promise task or fire completed early', async () => {
+    vi.useFakeTimers();
+    try {
+      const timer = new TaskTimer({ interval: 100, precision: false, stopOnCompleted: true });
+      let starts = 0;
+      let finish!: () => void;
+      const completedIds: string[] = [];
+      const completed = vi.fn();
+      timer.on(Event.TASK_COMPLETED, (e: ITaskTimerEvent) => completedIds.push(e.task!.id));
+      timer.on(Event.COMPLETED, completed);
+
+      timer.add({
+        id: 'once',
+        totalRuns: 1,
+        callback: (): Promise<void> => {
+          starts++;
+          return new Promise<void>((resolve) => {
+            finish = resolve;
+          });
+        }
+      });
+      timer.add({ id: 'other', totalRuns: 20, callback: noop });
+
+      timer.start();
+      await vi.advanceTimersByTimeAsync(400); // 4 ticks before the promise settles
+
+      expect(starts).toBe(1);
+      expect(timer.get('once')!.currentRuns).toBe(1);
+      expect(completedIds).toEqual([]);
+
+      finish();
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(completedIds).toEqual(['once']);
+      expect(completed).not.toHaveBeenCalled();
+      expect(timer.state).toBe(State.RUNNING);
+      timer.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not exceed totalRuns for a slow done()-style task or emit taskCompleted twice', () => {
+    vi.useFakeTimers();
+    try {
+      const timer = new TaskTimer({ interval: 100, precision: false, stopOnCompleted: true });
+      let starts = 0;
+      let finish!: () => void;
+      const completedIds: string[] = [];
+      const completed = vi.fn();
+      timer.on(Event.TASK_COMPLETED, (e: ITaskTimerEvent) => completedIds.push(e.task!.id));
+      timer.on(Event.COMPLETED, completed);
+
+      timer.add({
+        id: 'once',
+        totalRuns: 1,
+        callback(_task: Task, done?: () => void): void {
+          starts++;
+          finish = done!;
+        }
+      });
+      timer.add({ id: 'other', totalRuns: 20, callback: noop });
+
+      timer.start();
+      vi.advanceTimersByTime(400); // 4 ticks before done() is called
+
+      expect(starts).toBe(1);
+      expect(timer.get('once')!.currentRuns).toBe(1);
+      expect(completedIds).toEqual([]);
+
+      finish();
+      finish(); // duplicate done() call must be ignored
+      vi.advanceTimersByTime(100);
+
+      expect(completedIds).toEqual(['once']);
+      expect(completed).not.toHaveBeenCalled();
+      expect(timer.state).toBe(State.RUNNING);
+      timer.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports taskCompleted once when overlapping async runs finish after reaching totalRuns', async () => {
+    vi.useFakeTimers();
+    try {
+      const timer = new TaskTimer({ interval: 100, precision: false, stopOnCompleted: true });
+      const finishers: Array<() => void> = [];
+      const completedIds: string[] = [];
+      const completed = vi.fn();
+      timer.on(Event.TASK_COMPLETED, (e: ITaskTimerEvent) => completedIds.push(e.task!.id));
+      timer.on(Event.COMPLETED, completed);
+
+      timer.add({
+        id: 'twice',
+        totalRuns: 2,
+        callback: (): Promise<void> =>
+          new Promise<void>((resolve) => {
+            finishers.push(resolve);
+          })
+      });
+      timer.add({ id: 'other', totalRuns: 20, callback: noop });
+
+      timer.start();
+      await vi.advanceTimersByTimeAsync(400); // 4 ticks; only 2 runs should start
+
+      expect(finishers).toHaveLength(2);
+      expect(timer.get('twice')!.currentRuns).toBe(2);
+      expect(completedIds).toEqual([]);
+
+      finishers[0]!();
+      await Promise.resolve();
+      finishers[1]!();
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(completedIds).toEqual(['twice']);
+      expect(completed).not.toHaveBeenCalled();
+      expect(timer.state).toBe(State.RUNNING);
+      timer.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('completes on the next tick when totalRuns is lowered between runs', () => {
+    vi.useFakeTimers();
+    try {
+      const timer = new TaskTimer({ interval: 100, precision: false, stopOnCompleted: true });
+      const taskCompleted = vi.fn();
+      const completed = vi.fn();
+      timer.on(Event.TASK_COMPLETED, taskCompleted);
+      timer.on(Event.COMPLETED, completed);
+      timer.add({ id: 'sync', totalRuns: 10, callback: noop });
+      timer.start();
+      vi.advanceTimersByTime(300);
+
+      const task = timer.get('sync')!;
+      task.totalRuns = 2;
+      vi.advanceTimersByTime(300);
+
+      expect(task.currentRuns).toBe(3);
+      expect(taskCompleted).toHaveBeenCalledTimes(1);
+      expect(completed).toHaveBeenCalledTimes(1);
+      expect(timer.state).toBe(State.STOPPED);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits for a run in flight when totalRuns is lowered, even after a duplicate done()', () => {
+    vi.useFakeTimers();
+    try {
+      const timer = new TaskTimer({ interval: 100, precision: false });
+      const finishers: Array<() => void> = [];
+      const taskCompleted = vi.fn();
+      timer.on(Event.TASK_COMPLETED, taskCompleted);
+      timer.add({
+        id: 'slow',
+        totalRuns: 10,
+        callback(_task: Task, done?: () => void): void {
+          finishers.push(done!);
+        }
+      });
+      timer.start();
+      vi.advanceTimersByTime(200); // two runs in flight
+
+      finishers[0]!();
+      finishers[0]!(); // must not count as the second run finishing
+      timer.get('slow')!.totalRuns = 2;
+      vi.advanceTimersByTime(300);
+      expect(finishers).toHaveLength(2);
+      expect(taskCompleted).not.toHaveBeenCalled();
+
+      finishers[1]!();
+      expect(taskCompleted).toHaveBeenCalledTimes(1);
+      timer.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counts failed runs as finished when totalRuns is lowered', async () => {
+    vi.useFakeTimers();
+    try {
+      const timer = new TaskTimer({ interval: 100, precision: false, stopOnCompleted: true });
+      const completedIds: string[] = [];
+      timer.on(Event.TASK_COMPLETED, (e: ITaskTimerEvent) => completedIds.push(e.task!.id));
+      timer.add({
+        id: 'throws',
+        totalRuns: 10,
+        callback(): void {
+          throw new Error('sync');
+        }
+      });
+      timer.add({
+        id: 'rejects',
+        totalRuns: 10,
+        callback: (): Promise<void> => Promise.reject(new Error('async'))
+      });
+      timer.start();
+      await vi.advanceTimersByTimeAsync(200);
+
+      for (const task of timer.tasks) task.totalRuns = 1;
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(completedIds).toEqual(['throws', 'rejects']);
+      expect(timer.state).toBe(State.STOPPED);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not complete before the last callback when a task listener restarts the timer', () => {
+    vi.useFakeTimers();
+    try {
+      const timer = new TaskTimer({ interval: 100, precision: false, stopOnCompleted: true });
+      const calls: string[] = [];
+      timer.once(Event.TASK, () => timer.start());
+      timer.on(Event.TASK_COMPLETED, () => calls.push('taskCompleted'));
+      timer.add({ id: 'once', totalRuns: 1, callback: () => void calls.push('callback') });
+      timer.start();
+      vi.advanceTimersByTime(300);
+
+      expect(calls).toEqual(['callback', 'taskCompleted']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('emits taskError for a throwing callback', () =>
     new Promise<void>((resolve, reject) => {
       const timer = new TaskTimer(40);
